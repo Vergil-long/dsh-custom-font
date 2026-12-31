@@ -7,7 +7,10 @@
  *   node test/host.test.mjs
  */
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -208,15 +211,93 @@ await test('GET /settings/export：导出的是文件原文（含已写入的键
   assert.match(json.text, /"bodySize": 18/);
 });
 
-await test('GET /fonts：返回字符串数组结构（未装字体时为 []，也要是合法 JSON）', async () => {
-  const res = await call('/dsh-custom-font/fonts');
-  assert.equal(res.status, 200);
-  const json = res.json();
-  assert.ok(Array.isArray(json.fonts), 'fonts 必须是数组');
-  for (const font of json.fonts) {
-    assert.equal(typeof font.en, 'string');
-    assert.equal(typeof font.zh, 'string');
+// 只替换平台和子进程入口，仍通过已注册的路由检查缓存、刷新和降级。
+async function withFontCommand(platform, execFile, run) {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform');
+  const originalExec = childProcess.execFile;
+  try {
+    Object.defineProperty(process, 'platform', { value: platform });
+    childProcess.execFile = execFile;
+    syncBuiltinESMExports();
+    await run();
+  } finally {
+    Object.defineProperty(process, 'platform', original);
+    childProcess.execFile = originalExec;
+    syncBuiltinESMExports();
   }
+}
+
+const fontsUrl = '/dsh-custom-font/fonts';
+const refreshUrl = fontsUrl + '?refresh=1';
+
+await test('GET /fonts：Linux 读取字体族和别名，去重、缓存，刷新后更新', async () => {
+  const calls = [];
+  let output = ' Noto Sans, 思源黑体 ,\r\n思源黑体\n\nNoto Sans,Mono\n';
+  await withFontCommand('linux', (file, args, options, done) => {
+    calls.push({ file, args, options });
+    queueMicrotask(() => done(null, output));
+  }, async () => {
+    const [first, concurrent] = await Promise.all([call(fontsUrl), call(refreshUrl)]);
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.json().fonts, [
+      { en: 'Noto Sans', zh: 'Noto Sans' },
+      { en: '思源黑体', zh: '思源黑体' },
+      { en: 'Mono', zh: 'Mono' },
+    ]);
+    assert.deepEqual(concurrent.json(), first.json());
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].file, 'fc-list');
+    assert.deepEqual(calls[0].args, ['--format', '%{family}\n']);
+    assert.equal(calls[0].options.encoding, 'utf8');
+    assert.equal(calls[0].options.timeout, 15000);
+    assert.equal(calls[0].options.maxBuffer, 10 * 1024 * 1024);
+    output = 'New\n';
+    assert.deepEqual((await call(fontsUrl)).json(), first.json());
+    assert.equal(calls.length, 1);
+    assert.deepEqual((await call(refreshUrl)).json().fonts, [{ en: 'New', zh: 'New' }]);
+    assert.equal(calls.length, 2);
+  });
+});
+
+await test('GET /fonts：Linux 命令不可用、超时或无输出时回落空列表', async () => {
+  const cases = [
+    () => { throw new Error('EPERM'); },
+    () => {
+      const child = new EventEmitter();
+      queueMicrotask(() => child.emit('error', new Error('ENOENT')));
+      return child;
+    },
+    (file, args, options, done) => done(new Error('timeout'), 'partial'),
+    (file, args, options, done) => done(null, ' ,\n'),
+  ];
+  let attempts = 0;
+  for (const execFile of cases) {
+    await withFontCommand('linux', (...args) => {
+      attempts += 1;
+      return execFile(...args);
+    }, async () => {
+      const res = await call(refreshUrl);
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.json(), { fonts: [] });
+      assert.deepEqual((await call(fontsUrl)).json(), res.json());
+    });
+  }
+  assert.equal(attempts, cases.length);
+});
+
+await test('GET /fonts：Windows 保留中英文名，未支持的平台不启子进程', async () => {
+  const commands = [];
+  const execFile = (file, args, options, done) => {
+    commands.push(file);
+    done(null, '{"en":"SimHei","zh":"黑体"}');
+  };
+  await withFontCommand('win32', execFile, async () => {
+    assert.deepEqual((await call(refreshUrl)).json().fonts, [{ en: 'SimHei', zh: '黑体' }]);
+  });
+  await withFontCommand('darwin', execFile, async () => {
+    assert.deepEqual((await call(refreshUrl)).json().fonts, []);
+  });
+  assert.deepEqual(commands, ['powershell.exe']);
 });
 
 await test('方法不允许时返回 405', async () => {

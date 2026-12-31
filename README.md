@@ -13,7 +13,7 @@ Word-style, WYSIWYG, auto-saved.
 ## 功能特性
 
 - ✅ 像 Word 一样改：选字体、改字号、调加粗、选颜色，改动立刻应用到整个界面
-- ✅ **自动读取 Windows 已装字体库**（200+ 个字体自动进下拉框，可一键刷新）
+- ✅ **自动读取 Windows / Linux 已装字体库**（Linux 需要 fontconfig 的 `fc-list`，可一键刷新）
 - ✅ **中英文分开设置**：中文字体管汉字，西文字体管英文与数字（正文、标题各一套）
 - ✅ **插件内置字体**：自带 STIX2Text 与 Latin Modern Mono Light，任何电脑上效果一致；
   不写注册表、不需要管理员权限，可在高级设置里关闭
@@ -85,8 +85,9 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-custom-font
 ## 工作原理（给开发者）
 
 - **宿主端** `lib/index.js`
-  - `GET /dsh-custom-font/fonts`：用 PowerShell（.NET `InstalledFontCollection`）读取 Windows 已装字体，
-    返回「中文名 + 英文名」清单（内存缓存，`?refresh=1` 强制重读）
+  - `GET /dsh-custom-font/fonts`：Windows 通过 PowerShell（.NET `InstalledFontCollection`）读取中英文名，
+    Linux 通过 `fc-list` 读取字体族名及别名，去重后分别列出。结果缓存在内存中，`?refresh=1` 强制重读。
+    命令不可用或读取超时时，设置页会使用内置列表。
   - `GET/POST /dsh-custom-font/settings`：读写设置文件，写入按**类型白名单**过滤，先写临时文件再改名（原子写入）
   - `GET /dsh-custom-font/settings/export`：导出设置文件原文
   - `GET /dsh-custom-font/font-manifest`、`GET /dsh-custom-font/font-asset?name=…`：内置字体清单与文件本体
